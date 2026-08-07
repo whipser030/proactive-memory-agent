@@ -21,6 +21,7 @@ from harbor.models.trial.paths import TrialPaths
 from .config import MemoryAgentV3Config
 from .data import Task, create_adapter
 from .utils import visualize_trajectory
+from .agent_factory import create_action_agent
 
 logger = logging.getLogger(__name__)
 
@@ -42,44 +43,8 @@ class TaskResult(BaseModel):
 
 
 def create_agent(config: MemoryAgentV3Config, logs_dir: Path):
-    """Create agent — baseline (Terminus2) or memory-enabled (MemoryEnabledTerminus2)."""
-    common_kwargs = dict(
-        logs_dir=logs_dir,
-        model_name=config.model.model_name,
-        api_base=config.model.api_base,
-        api_key=config.model.api_key,
-        parser_name=config.model.parser_name,
-        max_turns=config.model.max_turns,
-        temperature=config.model.temperature,
-        enable_summarize=config.model.enable_summarize,
-        record_terminal_session=config.model.record_terminal_session,
-        truncation_pairs=getattr(config.model, "truncation_pairs", 0),
-    )
-
-    if not config.memory.enabled:
-        from harbor.agents.terminus_2.terminus_2 import Terminus2
-        logger.info("Creating baseline agent (no memory)")
-        return Terminus2(**common_kwargs)
-
-    from .memory_enabled_agent import MemoryEnabledTerminus2
-    logger.info("Creating memory-enabled agent")
-    return MemoryEnabledTerminus2(
-        **common_kwargs,
-        memory_model_name=config.memory.model_name,
-        memory_api_base=config.memory.api_base,
-        memory_api_key=config.memory.api_key,
-        memory_temperature=config.memory.temperature,
-        memory_max_thinking_tokens=getattr(config.memory, "max_thinking_tokens", None),
-        memory_keep_thinking=getattr(config.memory, "keep_thinking", False),
-        trigger_interval=config.memory.trigger_interval,
-        trigger_on_first_step=config.memory.trigger_on_first_step,
-        sliding_window_size=config.memory.sliding_window_size,
-        reset_status_on_episode=config.memory.reset_status_on_episode,
-        reset_knowledge_on_episode=config.memory.reset_knowledge_on_episode,
-        reset_procedural_on_episode=config.memory.reset_procedural_on_episode,
-        injection_method=getattr(config.memory, "injection_method", "system_prompt"),
-        memory_use_structured_tools=getattr(config.memory, "use_structured_tools", True),
-    )
+    """Backward-compatible wrapper around the shared action-agent factory."""
+    return create_action_agent(config.model, config.memory, logs_dir)
 
 
 async def run_task(task: Task, config: MemoryAgentV3Config, run_output_dir: Path) -> TaskResult:

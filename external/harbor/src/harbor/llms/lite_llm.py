@@ -65,6 +65,7 @@ class LiteLLM(BaseLLM):
         temperature: float = 1,
         api_base: str | None = None,
         api_key: str | None = None,
+        request_timeout_sec: float | None = None,
         session_id: str | None = None,
         collect_rollout_details: bool = False,
         max_thinking_tokens: int | None = None,
@@ -117,6 +118,7 @@ class LiteLLM(BaseLLM):
         self._supported_params = get_supported_openai_params(self._litellm_model_name)
         self._api_base = api_base
         self._api_key = api_key
+        self._request_timeout_sec = request_timeout_sec
         self._session_id = session_id
         self._collect_rollout_details = collect_rollout_details
         self._max_thinking_tokens = max_thinking_tokens
@@ -315,6 +317,7 @@ class LiteLLM(BaseLLM):
                 "logger_fn": logger_fn,
                 "api_base": self._api_base,
                 "api_key": self._api_key,
+                "timeout": self._request_timeout_sec,
                 "reasoning_effort": self._reasoning_effort,
             }
 
@@ -353,7 +356,10 @@ class LiteLLM(BaseLLM):
                         "enabled": True,
                         "max_tokens": budget,
                     }
-                elif "anthropic" in self._model_name.lower() or "claude" in self._model_name.lower():
+                elif (
+                    "anthropic" in self._model_name.lower()
+                    or "claude" in self._model_name.lower()
+                ):
                     # Direct Anthropic API: use thinking param
                     completion_kwargs["thinking"] = {
                         "type": "enabled",
@@ -541,15 +547,38 @@ class LiteLLM(BaseLLM):
 
             prompt_tokens = getattr(usage, "prompt_tokens", 0)
             completion_tokens = getattr(usage, "completion_tokens", 0)
+            reasoning_tokens = 0
+            completion_tokens_details = getattr(
+                usage, "completion_tokens_details", None
+            )
+            if completion_tokens_details is not None:
+                if isinstance(completion_tokens_details, dict):
+                    reasoning_tokens = (
+                        completion_tokens_details.get("reasoning_tokens", 0) or 0
+                    )
+                else:
+                    reasoning_tokens = (
+                        getattr(
+                            completion_tokens_details,
+                            "reasoning_tokens",
+                            0,
+                        )
+                        or 0
+                    )
 
             # Get cache tokens from prompt_tokens_details.cached_tokens
             cache_tokens = 0
             if hasattr(usage, "prompt_tokens_details"):
                 prompt_tokens_details = usage.prompt_tokens_details
                 if prompt_tokens_details is not None:
-                    cache_tokens = (
-                        getattr(prompt_tokens_details, "cached_tokens", 0) or 0
-                    )
+                    if isinstance(prompt_tokens_details, dict):
+                        cache_tokens = (
+                            prompt_tokens_details.get("cached_tokens", 0) or 0
+                        )
+                    else:
+                        cache_tokens = (
+                            getattr(prompt_tokens_details, "cached_tokens", 0) or 0
+                        )
 
             # Get cost from _hidden_params or calculate it
             cost = 0.0
@@ -565,11 +594,24 @@ class LiteLLM(BaseLLM):
                 except Exception:
                     cost = 0.0
 
+            if hasattr(usage, "model_dump"):
+                raw_usage = usage.model_dump()
+            elif isinstance(usage, dict):
+                raw_usage = dict(usage)
+            else:
+                raw_usage = {
+                    key: value
+                    for key, value in vars(usage).items()
+                    if not key.startswith("_")
+                }
+
             return UsageInfo(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
                 cache_tokens=cache_tokens,
                 cost_usd=float(cost),
+                raw_usage=raw_usage,
             )
         except (AttributeError, TypeError):
             return None

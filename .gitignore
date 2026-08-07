@@ -21,6 +21,10 @@ wandb/
 *.sqsh
 *.log
 
+# Local evaluation work
+tests/
+knowledge_work/
+
 # Editors
 .vscode/
 .idea/

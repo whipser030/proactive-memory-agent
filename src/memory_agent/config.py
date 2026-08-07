@@ -13,6 +13,11 @@ class ModelConfig(BaseModel):
     model_name: str = "openrouter/anthropic/claude-sonnet-4"
     api_base: str | None = None
     api_key: str | None = None
+    request_timeout_sec: float = Field(
+        default=600.0,
+        gt=0,
+        description="Timeout in seconds for each Action Agent model request.",
+    )
     temperature: float = 0.7
     max_turns: int = 50
     parser_name: str = "xml"
@@ -50,6 +55,11 @@ class MemoryConfig(BaseModel):
     api_key: str | None = Field(
         default=None,
         description="API key for the Memory Agent model",
+    )
+    request_timeout_sec: float = Field(
+        default=600.0,
+        gt=0,
+        description="Timeout in seconds for each Memory Agent model request.",
     )
     temperature: float = Field(
         default=0.3,

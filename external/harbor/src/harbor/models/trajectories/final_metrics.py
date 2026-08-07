@@ -14,7 +14,13 @@ class FinalMetrics(BaseModel):
     )
     total_completion_tokens: int | None = Field(
         default=None,
-        description="Sum of all completion tokens across all steps",
+        description=(
+            "Sum of all completion tokens across all steps, including reasoning tokens"
+        ),
+    )
+    total_reasoning_tokens: int | None = Field(
+        default=None,
+        description="Sum of provider-reported hidden reasoning/thinking tokens",
     )
     total_cached_tokens: int | None = Field(
         default=None,

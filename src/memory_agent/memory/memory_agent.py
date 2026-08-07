@@ -11,6 +11,7 @@ Key design:
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 from .universal_memory import UniversalMemory, MemoryEntry
@@ -128,6 +129,15 @@ class MemoryAgentResult:
     reasoning_phase2: str | None = None
     user_prompt_phase1: str | None = None
     user_prompt_phase2: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+    visible_completion_tokens: int = 0
+    cache_tokens: int = 0
+    cost_usd: float = 0.0
+    latency_sec: float = 0.0
+    model_calls: list[dict] | None = None
+    errors: list[str] | None = None
 
 
 # =============================================================================
@@ -350,19 +360,37 @@ If no, write <no_intervention/>.
         Returns:
             MemoryAgentResult with operations, injection decision, and metadata.
         """
+        started_at = time.monotonic()
+        errors: list[str] = []
+        model_calls: list[dict] = []
         # Phase 1: Bank management
         phase1_prompt = self._build_phase1_prompt(observation, step_count)
         operations = []
         raw1 = None
 
         reasoning1 = None
+        phase1_started = time.monotonic()
         try:
             response1 = await self._call_llm_phase1(phase1_prompt)
+            model_calls.append(
+                self._model_call_metrics(
+                    "phase1", response1, time.monotonic() - phase1_started
+                )
+            )
             raw1 = getattr(response1, 'content', None)
             reasoning1 = getattr(response1, 'reasoning_content', None)
             operations = self._execute_tool_calls(response1)
         except Exception as e:
             logger.error(f"Phase 1 error: {e}", exc_info=True)
+            error = f"phase1: {type(e).__name__}: {e}"
+            errors.append(error)
+            if not model_calls or model_calls[-1]["phase"] != "phase1":
+                model_calls.append(
+                    self._model_call_metrics(
+                        "phase1", None, time.monotonic() - phase1_started,
+                        error=error,
+                    )
+                )
 
         logger.info(
             f"Phase 1: {len(operations)} ops, "
@@ -376,14 +404,29 @@ If no, write <no_intervention/>.
         raw2 = None
         reasoning2 = None
 
+        phase2_started = time.monotonic()
         try:
             response2 = await self._call_llm_phase2(phase2_prompt)
+            model_calls.append(
+                self._model_call_metrics(
+                    "phase2", response2, time.monotonic() - phase2_started
+                )
+            )
             raw2 = getattr(response2, 'content', None) or ""
             reasoning2 = getattr(response2, 'reasoning_content', None)
             context_for_action = self._parse_phase2_response(raw2)
             should_inject = context_for_action is not None
         except Exception as e:
             logger.error(f"Phase 2 error: {e}", exc_info=True)
+            error = f"phase2: {type(e).__name__}: {e}"
+            errors.append(error)
+            if not model_calls or model_calls[-1]["phase"] != "phase2":
+                model_calls.append(
+                    self._model_call_metrics(
+                        "phase2", None, time.monotonic() - phase2_started,
+                        error=error,
+                    )
+                )
 
         logger.info(f"Phase 2: {'INJECT' if should_inject else 'NO-OP'}")
 
@@ -397,7 +440,59 @@ If no, write <no_intervention/>.
             reasoning_phase2=reasoning2,
             user_prompt_phase1=phase1_prompt,
             user_prompt_phase2=phase2_prompt,
+            prompt_tokens=sum(call["prompt_tokens"] or 0 for call in model_calls),
+            completion_tokens=sum(
+                call["completion_tokens"] or 0 for call in model_calls
+            ),
+            reasoning_tokens=sum(
+                call["reasoning_tokens"] or 0 for call in model_calls
+            ),
+            visible_completion_tokens=sum(
+                call["visible_completion_tokens"] or 0 for call in model_calls
+            ),
+            cache_tokens=sum(call["cache_tokens"] or 0 for call in model_calls),
+            cost_usd=sum(call["cost_usd"] or 0.0 for call in model_calls),
+            latency_sec=time.monotonic() - started_at,
+            model_calls=model_calls,
+            errors=errors,
         )
+
+    def _model_call_metrics(
+        self, phase: str, response, latency_sec: float, *,
+        error: str | None = None,
+    ) -> dict:
+        """Normalize one Memory LLM call without dropping reasoning tokens."""
+        usage = getattr(response, "usage", None) if response is not None else None
+        completion_tokens = (
+            getattr(usage, "completion_tokens", None) if usage is not None else None
+        )
+        reasoning_tokens = (
+            getattr(usage, "reasoning_tokens", 0) if usage is not None else None
+        )
+        return {
+            "phase": phase,
+            "model": getattr(self.llm, "_model_name", None),
+            "prompt_tokens": (
+                getattr(usage, "prompt_tokens", None) if usage is not None else None
+            ),
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "visible_completion_tokens": (
+                max(completion_tokens - (reasoning_tokens or 0), 0)
+                if completion_tokens is not None else None
+            ),
+            "cache_tokens": (
+                getattr(usage, "cache_tokens", None) if usage is not None else None
+            ),
+            "cost_usd": (
+                getattr(usage, "cost_usd", None) if usage is not None else None
+            ),
+            "raw_usage": (
+                getattr(usage, "raw_usage", None) if usage is not None else None
+            ),
+            "latency_sec": latency_sec,
+            "error": error,
+        }
 
     # -----------------------------------------------------------------
     # Tool execution (Phase 1)

@@ -56,7 +56,9 @@ class SubagentMetrics:
 
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
+    total_reasoning_tokens: int = 0
     total_cached_tokens: int = 0
+    model_call_count: int = 0
     total_cost_usd: float = 0.0
 
 
@@ -71,6 +73,7 @@ class Terminus2(BaseAgent):
         parser_name: str = "json",
         api_base: str | None = None,
         api_key: str | None = None,
+        request_timeout_sec: float | None = None,
         temperature: float = 0.7,
         reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "default"]
         | None = None,
@@ -152,6 +155,7 @@ class Terminus2(BaseAgent):
             model_name=model_name,
             api_base=api_base,
             api_key=api_key,
+            request_timeout_sec=request_timeout_sec,
             temperature=temperature,
             collect_rollout_details=collect_rollout_details,
             session_id=session_id,
@@ -494,29 +498,32 @@ class Terminus2(BaseAgent):
         Args:
             usage_info: Usage information from LLM response containing token counts and cost
         """
+        self._subagent_metrics.model_call_count += 1
         if not usage_info:
             return
 
         self._subagent_metrics.total_prompt_tokens += usage_info.prompt_tokens
         self._subagent_metrics.total_completion_tokens += usage_info.completion_tokens
+        self._subagent_metrics.total_reasoning_tokens += usage_info.reasoning_tokens
         self._subagent_metrics.total_cached_tokens += usage_info.cache_tokens
         self._subagent_metrics.total_cost_usd += usage_info.cost_usd
 
-    def _extract_usage_metrics(self, usage_info) -> tuple[int, int, int, float]:
+    def _extract_usage_metrics(self, usage_info) -> tuple[int, int, int, int, float]:
         """Extract and normalize metrics from usage info.
 
         Args:
             usage_info: Usage information from LLM response
 
         Returns:
-            Tuple of (prompt_tokens, completion_tokens, cached_tokens, cost_usd)
+            Tuple of prompt, completion, reasoning, cached tokens, and cost.
         """
         if not usage_info:
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, 0
 
         return (
             usage_info.prompt_tokens,
             usage_info.completion_tokens,
+            usage_info.reasoning_tokens,
             usage_info.cache_tokens,
             usage_info.cost_usd if usage_info.cost_usd > 0 else 0,
         )
@@ -1275,13 +1282,29 @@ so ask everything you need to know."""
                             ]
                         ),
                         metrics=Metrics(
-                            prompt_tokens=chat.total_input_tokens - tokens_before_input,
-                            completion_tokens=chat.total_output_tokens
-                            - tokens_before_output,
+                            prompt_tokens=(
+                                chat.total_input_tokens - tokens_before_input
+                                if llm_response.usage
+                                else None
+                            ),
+                            completion_tokens=(
+                                chat.total_output_tokens - tokens_before_output
+                                if llm_response.usage
+                                else None
+                            ),
+                            reasoning_tokens=(
+                                llm_response.usage.reasoning_tokens
+                                if llm_response.usage
+                                else None
+                            ),
                             cached_tokens=cache_tokens_used
                             if cache_tokens_used > 0
                             else None,
                             cost_usd=step_cost if step_cost > 0 else None,
+                            extra={"raw_usage": llm_response.usage.raw_usage}
+                            if llm_response.usage
+                            and llm_response.usage.raw_usage is not None
+                            else None,
                             prompt_token_ids=llm_response.prompt_token_ids,
                             completion_token_ids=llm_response.completion_token_ids,
                             logprobs=llm_response.logprobs,
@@ -1401,13 +1424,29 @@ so ask everything you need to know."""
                     tool_calls=tool_calls,
                     observation=Observation(results=observation_results),
                     metrics=Metrics(
-                        prompt_tokens=chat.total_input_tokens - tokens_before_input,
-                        completion_tokens=chat.total_output_tokens
-                        - tokens_before_output,
+                        prompt_tokens=(
+                            chat.total_input_tokens - tokens_before_input
+                            if llm_response.usage
+                            else None
+                        ),
+                        completion_tokens=(
+                            chat.total_output_tokens - tokens_before_output
+                            if llm_response.usage
+                            else None
+                        ),
+                        reasoning_tokens=(
+                            llm_response.usage.reasoning_tokens
+                            if llm_response.usage
+                            else None
+                        ),
                         cached_tokens=cache_tokens_used
                         if cache_tokens_used > 0
                         else None,
                         cost_usd=step_cost if step_cost > 0 else None,
+                        extra={"raw_usage": llm_response.usage.raw_usage}
+                        if llm_response.usage
+                        and llm_response.usage.raw_usage is not None
+                        else None,
                         prompt_token_ids=llm_response.prompt_token_ids,
                         completion_token_ids=llm_response.completion_token_ids,
                         logprobs=llm_response.logprobs,
@@ -1493,6 +1532,14 @@ so ask everything you need to know."""
                 "n_episodes": actual_episodes,
                 "api_request_times_msec": self._api_request_times,
                 "summarization_count": self._summarization_count,
+                "n_reasoning_tokens": (
+                    self._chat.total_reasoning_tokens
+                    + self._subagent_metrics.total_reasoning_tokens
+                ),
+                "n_model_calls": (
+                    self._chat.total_model_calls
+                    + self._subagent_metrics.model_call_count
+                ),
             }
             if self._store_all_messages:
                 context.metadata["all_messages"] = self._chat.messages
@@ -1567,9 +1614,13 @@ so ask everything you need to know."""
                     metrics=Metrics(
                         prompt_tokens=usage_info.prompt_tokens,
                         completion_tokens=usage_info.completion_tokens,
+                        reasoning_tokens=usage_info.reasoning_tokens,
                         cached_tokens=usage_info.cache_tokens,
                         cost_usd=usage_info.cost_usd
                         if usage_info.cost_usd > 0
+                        else None,
+                        extra={"raw_usage": usage_info.raw_usage}
+                        if usage_info.raw_usage is not None
                         else None,
                         prompt_token_ids=response.prompt_token_ids,
                         completion_token_ids=response.completion_token_ids,
@@ -1612,7 +1663,7 @@ so ask everything you need to know."""
         Returns:
             SubagentTrajectoryRef for inclusion in parent trajectory
         """
-        total_prompt, total_completion, total_cached, total_cost = (
+        total_prompt, total_completion, total_reasoning, total_cached, total_cost = (
             self._extract_usage_metrics(usage_info)
         )
 
@@ -1631,6 +1682,7 @@ so ask everything you need to know."""
             final_metrics=FinalMetrics(
                 total_prompt_tokens=total_prompt,
                 total_completion_tokens=total_completion,
+                total_reasoning_tokens=total_reasoning,
                 total_cached_tokens=total_cached,
                 total_cost_usd=total_cost if total_cost > 0 else None,
             ),
@@ -1760,6 +1812,9 @@ so ask everything you need to know."""
         final_metrics = FinalMetrics(
             total_prompt_tokens=self._context.n_input_tokens,
             total_completion_tokens=self._context.n_output_tokens,
+            total_reasoning_tokens=(
+                (self._context.metadata or {}).get("n_reasoning_tokens", 0)
+            ),
             total_cached_tokens=self._context.n_cache_tokens or 0,
             total_cost_usd=self._context.cost_usd if self._context.cost_usd else None,
         )

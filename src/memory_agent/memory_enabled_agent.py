@@ -12,13 +12,10 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-from harbor.agents.terminus_2.terminus_2 import Terminus2, Command
-from harbor.environments.base import BaseEnvironment
+from harbor.agents.terminus_2.terminus_2 import Terminus2
 from harbor.llms.base import ContextLengthExceededError
 from harbor.llms.lite_llm import LiteLLM
-from harbor.models.agent.context import AgentContext
 
 from .memory import (
     UniversalMemory,
@@ -46,8 +43,10 @@ class MemoryEnabledTerminus2(Terminus2):
         logs_dir: Path,
         model_name: str,
         memory_model_name: str = "openrouter/anthropic/claude-opus-4.6",
+        memory_model_info: dict | None = None,
         memory_api_base: str | None = None,
         memory_api_key: str | None = None,
+        memory_request_timeout_sec: float = 600.0,
         memory_temperature: float = 0.3,
         memory_max_thinking_tokens: int | None = None,
         memory_keep_thinking: bool = False,
@@ -70,8 +69,10 @@ class MemoryEnabledTerminus2(Terminus2):
             model_name=memory_model_name,
             api_base=memory_api_base,
             api_key=memory_api_key,
+            request_timeout_sec=memory_request_timeout_sec,
             temperature=memory_temperature,
             max_thinking_tokens=memory_max_thinking_tokens,
+            model_info=memory_model_info,
         )
         self._memory_agent = MemoryAgent(llm=self._memory_llm, memory=self._memory, keep_thinking=memory_keep_thinking, use_structured_tools=memory_use_structured_tools)
         self._injection_method = injection_method
@@ -112,6 +113,15 @@ class MemoryEnabledTerminus2(Terminus2):
         self._memory_operation_count: int = 0
         self._injection_count: int = 0
         self._noop_count: int = 0
+        self._memory_error_count: int = 0
+        self._memory_prompt_tokens: int = 0
+        self._memory_completion_tokens: int = 0
+        self._memory_reasoning_tokens: int = 0
+        self._memory_visible_completion_tokens: int = 0
+        self._memory_cache_tokens: int = 0
+        self._memory_model_call_count: int = 0
+        self._memory_cost_usd: float = 0.0
+        self._memory_latency_sec: float = 0.0
         self._memory_step_in_episode: int = 0
 
         # Memory trajectory log
@@ -210,6 +220,15 @@ class MemoryEnabledTerminus2(Terminus2):
             )
 
             self._memory_operation_count += len(result.operations)
+            self._memory_prompt_tokens += result.prompt_tokens
+            self._memory_completion_tokens += result.completion_tokens
+            self._memory_reasoning_tokens += result.reasoning_tokens
+            self._memory_visible_completion_tokens += result.visible_completion_tokens
+            self._memory_cache_tokens += result.cache_tokens
+            self._memory_model_call_count += len(result.model_calls or [])
+            self._memory_cost_usd += result.cost_usd
+            self._memory_latency_sec += result.latency_sec
+            self._memory_error_count += len(result.errors or [])
 
             # Handle context decision
             if result.should_inject and result.context_for_action:
@@ -239,6 +258,7 @@ class MemoryEnabledTerminus2(Terminus2):
                 await self._save_container_snapshot(step_count)
 
         except Exception as e:
+            self._memory_error_count += 1
             logger.error(f"Memory agent error at step {step_count}: {e}", exc_info=True)
             self._record_memory_step(
                 trigger_step=trigger_step,
@@ -556,8 +576,18 @@ class MemoryEnabledTerminus2(Terminus2):
                     results=[ObservationResult(content=observation)]
                 ),
                 metrics=Metrics(
-                    prompt_tokens=chat.total_input_tokens - tokens_before_input,
-                    completion_tokens=chat.total_output_tokens - tokens_before_output,
+                    prompt_tokens=(
+                        chat.total_input_tokens - tokens_before_input
+                        if llm_response.usage else None
+                    ),
+                    completion_tokens=(
+                        chat.total_output_tokens - tokens_before_output
+                        if llm_response.usage else None
+                    ),
+                    reasoning_tokens=(
+                        llm_response.usage.reasoning_tokens
+                        if llm_response.usage else None
+                    ),
                     cached_tokens=cache_tokens_used if cache_tokens_used > 0 else None,
                     cost_usd=step_cost if step_cost > 0 else None,
                     prompt_token_ids=llm_response.prompt_token_ids,
@@ -624,8 +654,18 @@ class MemoryEnabledTerminus2(Terminus2):
                 observation=Observation(results=observation_results) if observation_results else None,
                 extra=extra if extra else None,
                 metrics=Metrics(
-                    prompt_tokens=chat.total_input_tokens - tokens_before_input,
-                    completion_tokens=chat.total_output_tokens - tokens_before_output,
+                    prompt_tokens=(
+                        chat.total_input_tokens - tokens_before_input
+                        if llm_response.usage else None
+                    ),
+                    completion_tokens=(
+                        chat.total_output_tokens - tokens_before_output
+                        if llm_response.usage else None
+                    ),
+                    reasoning_tokens=(
+                        llm_response.usage.reasoning_tokens
+                        if llm_response.usage else None
+                    ),
                     cached_tokens=cache_tokens_used if cache_tokens_used > 0 else None,
                     cost_usd=step_cost if step_cost > 0 else None,
                     prompt_token_ids=llm_response.prompt_token_ids,
@@ -709,6 +749,16 @@ class MemoryEnabledTerminus2(Terminus2):
             entry["user_prompt_phase1"] = result.user_prompt_phase1 or ""
             entry["user_prompt_phase2"] = result.user_prompt_phase2 or ""
             entry["observation"] = observation or ""
+            entry["model_calls"] = result.model_calls or []
+            entry["metrics"] = {
+                "prompt_tokens": result.prompt_tokens,
+                "completion_tokens": result.completion_tokens,
+                "reasoning_tokens": result.reasoning_tokens,
+                "visible_completion_tokens": result.visible_completion_tokens,
+                "cache_tokens": result.cache_tokens,
+                "cost_usd": result.cost_usd,
+                "latency_sec": result.latency_sec,
+            }
             entry["memory_snapshot"] = {
                 "status": self._memory.status or "",
                 "knowledge_count": len(self._memory.knowledge),
@@ -743,6 +793,12 @@ class MemoryEnabledTerminus2(Terminus2):
                 "total_injections": self._injection_count,
                 "total_noops": self._noop_count,
                 "final_memory_size": len(self._memory),
+                "model_call_count": self._memory_model_call_count,
+                "prompt_tokens": self._memory_prompt_tokens,
+                "completion_tokens": self._memory_completion_tokens,
+                "reasoning_tokens": self._memory_reasoning_tokens,
+                "visible_completion_tokens": self._memory_visible_completion_tokens,
+                "cache_tokens": self._memory_cache_tokens,
             },
             "steps": self._memory_trajectory_steps,
         }
@@ -758,4 +814,13 @@ class MemoryEnabledTerminus2(Terminus2):
             "operation_count": self._memory_operation_count,
             "injection_count": self._injection_count,
             "noop_count": self._noop_count,
+            "error_count": self._memory_error_count,
+            "input_tokens": self._memory_prompt_tokens,
+            "output_tokens": self._memory_completion_tokens,
+            "reasoning_tokens": self._memory_reasoning_tokens,
+            "visible_output_tokens": self._memory_visible_completion_tokens,
+            "cache_tokens": self._memory_cache_tokens,
+            "model_call_count": self._memory_model_call_count,
+            "cost_usd": self._memory_cost_usd,
+            "latency_sec": self._memory_latency_sec,
         }

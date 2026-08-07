@@ -10,8 +10,10 @@ class Chat:
         self._messages = []
         self._cumulative_input_tokens = 0
         self._cumulative_output_tokens = 0
+        self._cumulative_reasoning_tokens = 0
         self._cumulative_cache_tokens = 0
         self._cumulative_cost = 0.0
+        self._model_call_count = 0
         self._prompt_token_ids_list: list[list[int]] = []
         self._completion_token_ids_list: list[list[int]] = []
         self._logprobs_list: list[list[float]] = []
@@ -26,12 +28,20 @@ class Chat:
         return self._cumulative_output_tokens
 
     @property
+    def total_reasoning_tokens(self) -> int:
+        return self._cumulative_reasoning_tokens
+
+    @property
     def total_cache_tokens(self) -> int:
         return self._cumulative_cache_tokens
 
     @property
     def total_cost(self) -> float:
         return self._cumulative_cost
+
+    @property
+    def total_model_calls(self) -> int:
+        return self._model_call_count
 
     @property
     def messages(self) -> list:
@@ -83,9 +93,11 @@ class Chat:
 
         # Get token usage and cost from the LLM response
         usage = llm_response.usage
+        self._model_call_count += 1
         if usage is not None:
             self._cumulative_input_tokens += usage.prompt_tokens
             self._cumulative_output_tokens += usage.completion_tokens
+            self._cumulative_reasoning_tokens += usage.reasoning_tokens
             self._cumulative_cache_tokens += usage.cache_tokens
             self._cumulative_cost += usage.cost_usd
 
