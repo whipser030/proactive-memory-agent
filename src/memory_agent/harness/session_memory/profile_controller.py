@@ -80,6 +80,8 @@ class ProfileController:
     def _validate(cls, profile: ProfileRequirement) -> None:
         if not profile.requirement_id.strip():
             raise ValueError("profile requirement_id is required")
+        if not profile.source_quote.strip():
+            raise ValueError("profile source_quote is required")
         if not profile.requirement.strip():
             raise ValueError("profile requirement is required")
         if not profile.verification.strip():

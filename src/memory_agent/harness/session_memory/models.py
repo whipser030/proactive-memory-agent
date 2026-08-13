@@ -10,6 +10,7 @@ class ProfileRequirement:
     """One independently verifiable task requirement."""
 
     requirement_id: str
+    source_quote: str
     requirement: str
     verification: str
     state: str = "unverified"
@@ -20,6 +21,7 @@ class ProfileRequirement:
     def to_dict(self) -> dict[str, str | int]:
         return {
             "requirement_id": self.requirement_id,
+            "source_quote": self.source_quote,
             "requirement": self.requirement,
             "verification": self.verification,
             "state": self.state,

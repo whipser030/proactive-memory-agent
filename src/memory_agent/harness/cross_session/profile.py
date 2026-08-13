@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass
 
 from ..session_memory.models import ProfileRequirement
 
 
-_PROFILE_SYSTEM = """You extract a compact acceptance-rule table from the user's original task text.
+logger = logging.getLogger(__name__)
+
+
+_PROFILE_SYSTEM = """You extract evidence-grounded acceptance requirements from the user's original task text.
 
 Return exactly one build_task_profiles tool call.
 
@@ -21,16 +25,22 @@ Definitions:
 
 WM extraction rules:
 1. Output a requirements array, never a task summary or background paragraph.
-2. Each item must be independent: one requirement plus one concrete verification.
+2. Each item must contain, in order: one short source_quote, one independent requirement, and one concrete verification.
 3. Keep an item only when it can be checked through visible Agent operations or the final artifact, or when it changes the execution decision (for example an output path, mandatory source, deadline, exact limit, or prohibition).
 4. Drop descriptive context that neither changes execution nor supports observable acceptance.
 5. Preserve exact numbers, paths, formats, counts, deadlines, and prohibited outcomes inside the relevant requirement.
-6. Merge semantic duplicates. Do not repeat one requirement in different wording.
-7. verification must state the observable action and the exact success condition. File existence, openability, or a proxy must not stand in for content, quality, source, mapping, or format checks.
+6. source_quote must be the shortest continuous excerpt from TASK_INPUT that is sufficient to support the requirement. Do not copy a complete paragraph when a shorter excerpt is sufficient.
+7. requirement must not introduce a filename, path, number, quantity, limit, or mapping that source_quote does not support.
+8. Preserve quantifiers, negations, and constraint scope from source_quote, including each, every, all, only, separate, and must not. Never collapse one-output-per-item into one output with multiple sections.
+9. If one short source_quote cannot support the whole requirement, split it into independently supported requirements instead of filling gaps yourself.
+10. Merge semantic duplicates only when doing so preserves every number, quantifier, negation, mapping, and constraint scope.
+11. verification must state the observable action and the exact success condition. File existence, openability, or a proxy must not stand in for content, quality, source, mapping, or format checks.
 
 Examples of correct granularity:
+- source_quote: "contains every required section"
 - requirement: "The final deliverable contains every required section."
   verification: "Inspect the final deliverable and confirm each named section is present."
+- source_quote: "include the required assets"
 - requirement: "Required assets are included in the final deliverable."
   verification: "Inspect the deliverable itself; files in a staging directory are insufficient."
 
@@ -86,7 +96,8 @@ class TaskProfiles:
     def wm_content(self) -> str:
         """Compact query text; requirements remain independently stored."""
         return "\n".join(
-            f"[{item.requirement_id}] {item.requirement} Verify: {item.verification}"
+            f'[{item.requirement_id}] Source: "{item.source_quote}" '
+            f"Requirement: {item.requirement} Verify: {item.verification}"
             for item in self.requirements
         )
 
@@ -111,10 +122,15 @@ def profile_tool(*, include_ltm: bool) -> dict:
                     "items": {
                         "type": "object",
                         "properties": {
+                            "source_quote": {"type": "string"},
                             "requirement": {"type": "string"},
                             "verification": {"type": "string"},
                         },
-                        "required": ["requirement", "verification"],
+                        "required": [
+                            "source_quote",
+                            "requirement",
+                            "verification",
+                        ],
                         "additionalProperties": False,
                     },
                 },
@@ -174,6 +190,54 @@ def _clean_xml_response_protocol(task: str) -> str:
     ).strip()
 
 
+def _normalize_source_text(text: str) -> str:
+    """Normalize only case and whitespace for continuous quote matching."""
+    return " ".join(text.casefold().split())
+
+
+def _source_quote_matches(task: str, source_quote: str) -> bool:
+    quote = _normalize_source_text(source_quote)
+    return bool(quote) and quote in _normalize_source_text(task)
+
+
+def _parse_profile_call(response) -> tuple[list[dict[str, str]], str, str]:
+    calls = getattr(response, "tool_calls", None) or []
+    if not calls:
+        raise ValueError("missing build_task_profiles tool call")
+    function = calls[0].function
+    if function.name != "build_task_profiles":
+        raise ValueError("unexpected profile tool")
+    arguments = function.arguments
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments)
+    raw_requirements = arguments["wm_profile"]["requirements"]
+    # Some OpenAI-compatible providers double-encode array-valued tool
+    # arguments. Decode only this known field once; all later validation stays
+    # identical to a natively returned JSON array.
+    if isinstance(raw_requirements, str):
+        raw_requirements = json.loads(raw_requirements)
+    if not isinstance(raw_requirements, list) or not raw_requirements:
+        raise ValueError("empty wm_profile")
+    requirements: list[dict[str, str]] = []
+    for item in raw_requirements:
+        if not isinstance(item, dict):
+            raise ValueError("invalid wm_profile requirement")
+        parsed = {
+            "source_quote": str(item.get("source_quote", "")).strip(),
+            "requirement": str(item.get("requirement", "")).strip(),
+            "verification": str(item.get("verification", "")).strip(),
+        }
+        if not all(parsed.values()):
+            raise ValueError("incomplete wm_profile requirement")
+        requirements.append(parsed)
+    ltm = arguments.get("ltm_profile") or {}
+    return (
+        requirements,
+        str(ltm.get("content", "")).strip(),
+        str(ltm.get("scope", "")).strip(),
+    )
+
+
 class TaskProfileBuilder:
     def __init__(self, llm) -> None:
         self.llm = llm
@@ -182,15 +246,23 @@ class TaskProfileBuilder:
         error = ""
         responses: list[object] = []
         latencies: list[float] = []
+        retained: list[dict[str, str]] = []
+        retained_fingerprints: set[str] = set()
+        ltm_content = ""
+        ltm_scope = ""
+        ltm_captured = False
+
         for attempt in range(2):
             task_input = task
             if attempt == 1 and _contains_xml_response_protocol(task):
                 task_input = _clean_xml_response_protocol(task)
             prompt = (
-                "Build independent acceptance and execution requirements. Do not "
-                "write a task summary. Exclude information that is neither observable "
-                "in Agent operations/final artifacts nor decision-changing. Give each "
-                "retained requirement one concrete verification and success condition."
+                "Extract independent acceptance and execution requirements without "
+                "summarizing or changing their meaning. Give each retained requirement "
+                "the shortest continuous source_quote that supports it and one concrete "
+                "verification with a success condition. Exclude information that is "
+                "neither observable in Agent operations/final artifacts nor "
+                "decision-changing."
             )
             if include_ltm:
                 prompt += (
@@ -198,7 +270,11 @@ class TaskProfileBuilder:
                     "user rules about how the Agent should behave in future tasks."
                 )
             if error:
-                prompt += f"\nRepair the previous malformed output: {error}"
+                prompt += (
+                    "\nRepair the previous invalid profile items: "
+                    f"{error}\nValid items from the previous response are already "
+                    "retained; return repaired items only."
+                )
             started_at = time.monotonic()
             response = await self.llm.call(
                 prompt=(
@@ -217,52 +293,76 @@ class TaskProfileBuilder:
             latencies.append(time.monotonic() - started_at)
             responses.append(response)
             try:
-                calls = getattr(response, "tool_calls", None) or []
-                if not calls:
-                    raise ValueError("missing build_task_profiles tool call")
-                function = calls[0].function
-                if function.name != "build_task_profiles":
-                    raise ValueError("unexpected profile tool")
-                arguments = function.arguments
-                if isinstance(arguments, str):
-                    arguments = json.loads(arguments)
-                raw_requirements = arguments["wm_profile"]["requirements"]
-                if not isinstance(raw_requirements, list) or not raw_requirements:
-                    raise ValueError("empty wm_profile")
-                requirements: list[ProfileRequirement] = []
-                seen: set[str] = set()
-                for item in raw_requirements:
-                    if not isinstance(item, dict):
-                        raise ValueError("invalid wm_profile requirement")
-                    requirement = str(item.get("requirement", "")).strip()
-                    verification = str(item.get("verification", "")).strip()
-                    if not requirement or not verification:
-                        raise ValueError("incomplete wm_profile requirement")
-                    fingerprint = " ".join(requirement.lower().split())
-                    if fingerprint in seen:
-                        continue
-                    seen.add(fingerprint)
-                    requirements.append(ProfileRequirement(
-                        requirement_id=f"REQ-{len(requirements) + 1:03d}",
-                        requirement=requirement,
-                        verification=verification,
-                    ))
-                if not requirements:
-                    raise ValueError("empty wm_profile")
-                ltm = arguments.get("ltm_profile") or {}
-                ltm_content = str(ltm.get("content", "")).strip()
-                ltm_scope = str(ltm.get("scope", "")).strip()
-                return TaskProfiles(
-                    tuple(requirements),
-                    ltm_content,
-                    ltm_scope,
-                    tuple(responses),
-                    tuple(latencies),
+                items, call_ltm_content, call_ltm_scope = _parse_profile_call(
+                    response
                 )
+                if not ltm_captured:
+                    ltm_content = call_ltm_content
+                    ltm_scope = call_ltm_scope
+                    ltm_captured = True
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                 error = str(exc)
-        raise TaskProfileBuildError(
-            f"task profile generation failed after repair: {error}",
-            responses,
-            latencies,
+                if attempt == 1 and retained:
+                    logger.warning(
+                        "Profile repair response was malformed; retaining %d valid "
+                        "profile items and skipping the failed repair: %s",
+                        len(retained),
+                        error,
+                    )
+                    break
+                continue
+
+            invalid: list[dict[str, str]] = []
+            for item in items:
+                if not _source_quote_matches(task, item["source_quote"]):
+                    invalid.append(item)
+                    continue
+                fingerprint = _normalize_source_text(item["requirement"])
+                if fingerprint in retained_fingerprints:
+                    continue
+                retained_fingerprints.add(fingerprint)
+                retained.append(item)
+
+            if not invalid:
+                break
+            if attempt == 0:
+                # The retry is intentionally item-scoped: already valid entries stay
+                # retained, so one fabricated quote cannot erase the whole profile.
+                error = (
+                    "source_quote was not found as a continuous TASK_INPUT excerpt "
+                    "after ignoring case and whitespace: "
+                    + json.dumps(invalid, ensure_ascii=False)
+                )
+                continue
+            for item in invalid:
+                logger.warning(
+                    "Skipping profile item after source_quote repair failed: "
+                    "source_quote=%r requirement=%r",
+                    item["source_quote"],
+                    item["requirement"],
+                )
+
+        if not retained:
+            raise TaskProfileBuildError(
+                "task profile generation failed after repair: no valid wm_profile "
+                f"requirements ({error})",
+                responses,
+                latencies,
+            )
+
+        requirements = tuple(
+            ProfileRequirement(
+                requirement_id=f"REQ-{index:03d}",
+                source_quote=item["source_quote"],
+                requirement=item["requirement"],
+                verification=item["verification"],
+            )
+            for index, item in enumerate(retained, start=1)
+        )
+        return TaskProfiles(
+            requirements,
+            ltm_content,
+            ltm_scope,
+            tuple(responses),
+            tuple(latencies),
         )
