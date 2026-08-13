@@ -15,6 +15,10 @@ from harbor.agents.terminus_2.terminus_json_plain_parser import (
 from harbor.agents.terminus_2.terminus_xml_plain_parser import (
     TerminusXMLPlainParser,
 )
+from harbor.agents.terminus_2.staged_tool_result_compaction import (
+    StagedCompactionResult,
+    compact_old_tool_results,
+)
 from harbor.agents.terminus_2.tmux_session import TmuxSession
 from harbor.environments.base import BaseEnvironment
 from harbor.llms.base import (
@@ -91,6 +95,10 @@ class Terminus2(BaseAgent):
         llm: BaseLLM | None = None,
         interleaved_thinking: bool = False,
         truncation_pairs: int = 0,
+        context_compaction_enabled: bool = True,
+        context_compaction_trigger_ratio: float = 0.50,
+        context_compaction_prefix_ratio: float = 0.60,
+        context_compaction_tool_result_max_bytes: int = 10_000,
         *args,
         **kwargs,
     ):
@@ -221,12 +229,25 @@ class Terminus2(BaseAgent):
         self._subagent_rollout_details: list[
             RolloutDetail
         ] = []  # Track rollout details for each subagent
-        self._enable_summarize = (
-            enable_summarize  # Toggle for proactive and context limit summarization
-        )
+        # Legacy LLM summarization is intentionally disabled. Context pressure is
+        # handled deterministically by trimming only old terminal observations.
+        self._enable_summarize = False
+        if enable_summarize:
+            self.logger.debug(
+                "enable_summarize is superseded by deterministic staged context compaction"
+            )
         self._proactive_summarization_threshold = proactive_summarization_threshold
         self._truncation_pairs = truncation_pairs
         self._truncation_count = 0
+        self._context_compaction_enabled = context_compaction_enabled
+        self._context_compaction_trigger_ratio = context_compaction_trigger_ratio
+        self._context_compaction_prefix_ratio = context_compaction_prefix_ratio
+        self._context_compaction_tool_result_max_bytes = (
+            context_compaction_tool_result_max_bytes
+        )
+        self._context_compaction_count = 0
+        self._context_compaction_truncated_results = 0
+        self._context_compaction_omitted_bytes = 0
         self._tmux_pane_width = tmux_pane_width
         self._tmux_pane_height = tmux_pane_height
 
@@ -856,6 +877,92 @@ so ask everything you need to know."""
 
         return None
 
+    def _maybe_compact_context(
+        self, chat: Chat, pending_prompt: str, *, force: bool = False
+    ) -> StagedCompactionResult:
+        """Apply deterministic compaction to old tool results at context pressure."""
+        # The switch is authoritative, including overflow recovery. Disabling
+        # compaction must never silently mutate the action agent's context.
+        if not self._context_compaction_enabled:
+            completed_steps = len(chat.messages) // 2
+            prefix_steps = int(
+                completed_steps * self._context_compaction_prefix_ratio
+            )
+            return StagedCompactionResult(
+                [dict(message) for message in chat.messages],
+                False,
+                prefix_steps,
+                completed_steps - prefix_steps,
+                0,
+                0,
+            )
+
+        context_limit = self._llm.get_model_context_limit()
+        candidate_messages = [
+            *chat.messages,
+            {"role": "user", "content": pending_prompt},
+        ]
+        try:
+            from litellm.utils import token_counter
+
+            current_tokens = token_counter(
+                model=self._model_name, messages=candidate_messages
+            )
+        except Exception:
+            # Keep the pending observation in the fallback estimate. Omitting it
+            # could postpone compaction exactly when a large tool result arrives.
+            content_bytes = sum(
+                len(str(message.get("content", "")).encode("utf-8"))
+                for message in candidate_messages
+            )
+            current_tokens = max(1, (content_bytes + 3) // 4)
+
+        result = compact_old_tool_results(
+            chat.messages,
+            current_tokens=current_tokens,
+            context_limit=context_limit,
+            trigger_ratio=self._context_compaction_trigger_ratio,
+            compact_prefix_ratio=self._context_compaction_prefix_ratio,
+            max_result_bytes=self._context_compaction_tool_result_max_bytes,
+            force=force,
+        )
+        if result.truncated_result_count <= 0:
+            return result
+
+        chat._messages = result.messages
+        self._context_compaction_count += 1
+        self._context_compaction_truncated_results += result.truncated_result_count
+        self._context_compaction_omitted_bytes += result.omitted_bytes
+        message = (
+            "STAGED_CONTEXT_COMPACTION: trimmed "
+            f"{result.truncated_result_count} old tool results in the first "
+            f"{result.prefix_step_count} steps; retained the latest "
+            f"{result.retained_step_count} complete steps."
+        )
+        self.logger.info(message)
+        self._trajectory_steps.append(
+            Step(
+                step_id=len(self._trajectory_steps) + 1,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                source="system",
+                message=message,
+                extra={
+                    "context_compaction": True,
+                    "compaction_count": self._context_compaction_count,
+                    "trigger_ratio": self._context_compaction_trigger_ratio,
+                    "compact_prefix_ratio": self._context_compaction_prefix_ratio,
+                    "prefix_step_count": result.prefix_step_count,
+                    "retained_step_count": result.retained_step_count,
+                    "truncated_result_count": result.truncated_result_count,
+                    "omitted_bytes": result.omitted_bytes,
+                    "estimated_tokens_before": current_tokens,
+                    "context_limit": context_limit,
+                    "forced": force,
+                },
+            )
+        )
+        return result
+
     @retry(stop=stop_after_attempt(3), reraise=True)
     async def _query_llm(
         self,
@@ -866,6 +973,8 @@ so ask everything you need to know."""
         session: TmuxSession | None = None,
     ) -> LLMResponse:
         logging_path, prompt_path, response_path = logging_paths
+
+        self._maybe_compact_context(chat, prompt)
 
         if prompt_path is not None:
             prompt_path.write_text(prompt)
@@ -885,96 +994,14 @@ so ask everything you need to know."""
             return llm_response
 
         except ContextLengthExceededError:
-            # Try truncation first if configured
-            if self._truncation_pairs > 0 and self._truncate_context(chat):
-                self.logger.info("Retrying after context truncation.")
-                try:
-                    start_time = time.time()
-                    llm_response = await chat.chat(
-                        prompt,
-                        logging_path=logging_path,
-                    )
-                    end_time = time.time()
-                    self._api_request_times.append((end_time - start_time) * 1000)
-                    if response_path is not None:
-                        response_path.write_text(llm_response.content)
-                    return llm_response
-                except ContextLengthExceededError:
-                    self.logger.warning("Context still too long after truncation.")
-                    # Fall through to summarization or raise
-
-            # Then check whether we want to summarize
-            if not self._enable_summarize:
-                self.logger.debug("Context length exceeded and summarization is OFF.")
+            # One forced deterministic pass is the only overflow recovery. Never
+            # invoke an LLM summarizer or delete complete message pairs.
+            compacted = self._maybe_compact_context(chat, prompt, force=True)
+            if compacted.truncated_result_count <= 0:
                 raise
-
-            self.logger.debug("Context length exceeded. Using fallback summarization.")
-
-            if session is None:
-                raise RuntimeError("Cannot handle context length error without session")
-
-            self._unwind_messages_to_free_tokens(chat, target_free_tokens=4000)
-
-            summary_prompt = None
-            # Fallback 1: Try full summary
-            try:
-                self.logger.debug("SUMMARIZATION: Attempting full summary")
-                summary_prompt, subagent_trajectory_refs = await self._summarize(
-                    chat, original_instruction, session
-                )
-                # Store subagent_refs to include in the trajectory
-                self._pending_subagent_refs = subagent_trajectory_refs
-                # Store handoff prompt to add as a user step
-                self._pending_handoff_prompt = summary_prompt
-                self.logger.debug("SUMMARIZATION: Full summary succeeded")
-            except Exception as e:
-                self.logger.debug(f"SUMMARIZATION: Full summary failed: {e}")
-
-            # Fallback 2: Try short summary
-            if summary_prompt is None:
-                try:
-                    self.logger.debug("SUMMARIZATION: Attempting short summary")
-                    current_screen = await session.capture_pane(capture_entire=False)
-                    limited_screen = current_screen[-1000:] if current_screen else ""
-
-                    short_prompt = f"Briefly continue this task: {original_instruction}\n\nCurrent state: {limited_screen}\n\nNext steps (2-3 sentences):"
-
-                    short_llm_response: LLMResponse = await self._llm.call(
-                        prompt=short_prompt
-                    )
-                    summary_prompt = f"{original_instruction}\n\nSummary: {short_llm_response.content}"
-                    self.logger.debug("SUMMARIZATION: Short summary succeeded")
-                except Exception as e:
-                    self.logger.error(f"SUMMARIZATION: Short summary failed: {e}")
-
-            # Fallback 3: Ultimate fallback (no LLM calls)
-            if summary_prompt is None:
-                self.logger.debug("SUMMARIZATION: Using ultimate fallback")
-                current_screen = await session.capture_pane(capture_entire=False)
-                limited_screen = current_screen[-1000:] if current_screen else ""
-                summary_prompt = (
-                    f"{original_instruction}\n\nCurrent state: {limited_screen}"
-                )
-
-            if prompt_path is not None:
-                prompt_path.write_text(summary_prompt)
-
-            try:
-                start_time = time.time()
-                llm_response = await chat.chat(
-                    summary_prompt,
-                    logging_path=logging_path,
-                )
-                end_time = time.time()
-                request_time_ms = (end_time - start_time) * 1000
-                self._api_request_times.append(request_time_ms)
-
-            except Exception as e:
-                self.logger.error(f"Even fallback chat failed: {e}")
-                llm_response = LLMResponse(
-                    content="Technical difficulties. Please continue with the task."
-                )
-
+            start_time = time.time()
+            llm_response = await chat.chat(prompt, logging_path=logging_path)
+            self._api_request_times.append((time.time() - start_time) * 1000)
             if response_path is not None:
                 response_path.write_text(llm_response.content)
             return llm_response
@@ -1123,12 +1150,10 @@ so ask everything you need to know."""
                 return True, self._timeout_template.format(
                     timeout_sec=command.duration_sec,
                     command=command.keystrokes,
-                    terminal_state=self._limit_output_length(
-                        await session.get_incremental_output()
-                    ),
+                    terminal_state=await session.get_incremental_output(),
                 )
 
-        return False, self._limit_output_length(await session.get_incremental_output())
+        return False, await session.get_incremental_output()
 
     async def _run_agent_loop(
         self,
@@ -1159,19 +1184,6 @@ so ask everything you need to know."""
             if not await self._session.is_session_alive():
                 self.logger.debug("Session has ended, breaking out of agent loop")
                 return episode + 1
-
-            if original_instruction and self._enable_summarize:
-                proactive_summary_result = await self._check_proactive_summarization(
-                    chat,
-                    original_instruction,
-                    self._session,
-                )
-                if proactive_summary_result:
-                    prompt, subagent_refs = proactive_summary_result
-                    # Store subagent_refs to add a system step later
-                    self._pending_subagent_refs = subagent_refs
-                    # Also store the handoff prompt to add as a user step
-                    self._pending_handoff_prompt = prompt
 
             logging_paths = self._setup_episode_logging(logging_dir, episode)
 
@@ -1335,10 +1347,10 @@ so ask everything you need to know."""
                 if feedback and "WARNINGS:" in feedback:
                     observation = (
                         f"Previous response had warnings:\n{feedback}\n\n"
-                        f"{self._limit_output_length(terminal_output)}"
+                        f"{terminal_output}"
                     )
                 else:
-                    observation = self._limit_output_length(terminal_output)
+                    observation = terminal_output
 
             # Record the step in trajectory
             cache_tokens_used = chat.total_cache_tokens - tokens_before_cache
@@ -1480,9 +1492,7 @@ so ask everything you need to know."""
             raise RuntimeError("Session is not set")
 
         # Get the terminal state for the initial prompt
-        terminal_state = self._limit_output_length(
-            await self._session.get_incremental_output()
-        )
+        terminal_state = await self._session.get_incremental_output()
 
         initial_prompt = self._prompt_template.format(
             instruction=instruction,
@@ -1532,6 +1542,13 @@ so ask everything you need to know."""
                 "n_episodes": actual_episodes,
                 "api_request_times_msec": self._api_request_times,
                 "summarization_count": self._summarization_count,
+                "context_compaction_count": self._context_compaction_count,
+                "context_compaction_truncated_results": (
+                    self._context_compaction_truncated_results
+                ),
+                "context_compaction_omitted_bytes": (
+                    self._context_compaction_omitted_bytes
+                ),
                 "n_reasoning_tokens": (
                     self._chat.total_reasoning_tokens
                     + self._subagent_metrics.total_reasoning_tokens

@@ -8,17 +8,23 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def _working_memory_text(memory_data: dict) -> str:
+    """Read the trigger-path name while preserving legacy status support."""
+    return memory_data.get("working_memory", memory_data.get("status", ""))
+
+
 def _generate_memory_html(memory_data: dict, standalone: bool = False) -> str:
     """Generate HTML content for memory visualization.
     
     Args:
-        memory_data: Memory data dict with status, knowledge, procedural
+        memory_data: Memory data with working_memory (or legacy status), knowledge,
+            and procedural entries
         standalone: If True, include full HTML structure; if False, return fragment
     
     Returns:
         HTML string
     """
-    status = memory_data.get('status', '')
+    status = _working_memory_text(memory_data)
     knowledge = memory_data.get('knowledge', [])
     procedural = memory_data.get('procedural', [])
     
@@ -807,7 +813,7 @@ def visualize_trajectory(trajectory_file: Path, save_html: bool = True) -> Path 
                 html_parts.append(f"""
                 <div style="color:#555; font-size:11px; margin-top:8px;">
                     Memory: {snapshot.get('knowledge_count', 0)} knowledge, {snapshot.get('procedural_count', 0)} procedural |
-                    Status: {escape(snapshot.get('status', ''))}
+                    Working memory: {escape(_working_memory_text(snapshot))}
                 </div>
 """)
             html_parts.append("            </div>\n")
@@ -1250,7 +1256,7 @@ def visualize_memory_trajectory(trajectory_file: Path, save_html: bool = True) -
             if snapshot:
                 html_parts.append(f'''
             <div class="memory-snapshot">
-                <strong>Memory Snapshot:</strong> Status: "{escape(snapshot.get('status', '')[:100])}" | 
+                <strong>Memory Snapshot:</strong> Working memory: "{escape(_working_memory_text(snapshot)[:100])}" |
                 Knowledge: {snapshot.get('knowledge_count', 0)} | 
                 Procedural: {snapshot.get('procedural_count', 0)}
             </div>

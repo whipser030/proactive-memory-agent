@@ -4,7 +4,16 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class ActionContextCompactionConfig(BaseModel):
+    """Deterministic compaction of old action-agent tool results."""
+
+    enabled: bool = True
+    trigger_ratio: float = Field(default=0.50, gt=0.0, lt=1.0)
+    compact_prefix_ratio: float = Field(default=0.60, gt=0.0, lt=1.0)
+    tool_result_max_bytes: int = Field(default=10_000, ge=1_000)
 
 
 class ModelConfig(BaseModel):
@@ -21,12 +30,104 @@ class ModelConfig(BaseModel):
     temperature: float = 0.7
     max_turns: int = 50
     parser_name: str = "xml"
-    enable_summarize: bool = True
+    enable_summarize: bool = Field(
+        default=False,
+        description="Deprecated compatibility field; LLM context summarization is disabled.",
+    )
     record_terminal_session: bool = True
     truncation_pairs: int = Field(
         default=0,
-        description="When context overflows, drop N oldest (assistant,user) pairs after the first turn. 0 = disabled (use summarization fallback).",
+        description="Deprecated compatibility field; complete message pairs are no longer dropped.",
     )
+    context_compaction: ActionContextCompactionConfig = Field(
+        default_factory=ActionContextCompactionConfig
+    )
+
+
+class TriggerPolicyConfig(BaseModel):
+    """Tunable thresholds and pattern extensions for the trigger gate."""
+
+    repeat_failure_threshold: int = Field(default=2, ge=1)
+    ephemeral_issue_ttl_steps: int = Field(default=2, ge=1)
+    max_open_issues: int = Field(default=128, ge=1)
+    pattern_overrides: dict[str, str] = Field(default_factory=dict)
+    pattern_additions: dict[str, list[str]] = Field(default_factory=dict)
+    log_decisions: bool = True
+
+    @field_validator("pattern_overrides")
+    @classmethod
+    def validate_pattern_overrides(cls, value: dict[str, str]) -> dict[str, str]:
+        import re
+
+        for name, pattern in value.items():
+            try:
+                re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+            except re.error as exc:
+                raise ValueError(f"invalid trigger pattern {name!r}: {exc}") from exc
+        return value
+
+    @field_validator("pattern_additions")
+    @classmethod
+    def validate_pattern_additions(
+        cls, value: dict[str, list[str]]
+    ) -> dict[str, list[str]]:
+        import re
+
+        for name, patterns in value.items():
+            for pattern in patterns:
+                try:
+                    re.compile(pattern, re.IGNORECASE | re.MULTILINE)
+                except re.error as exc:
+                    raise ValueError(
+                        f"invalid trigger pattern addition {name!r}: {exc}"
+                    ) from exc
+        return value
+
+
+class LTMModelEndpointConfig(BaseModel):
+    """Independent LiteLLM endpoint used by cross-session retrieval."""
+
+    model_name: str = ""
+    api_base: str | None = None
+    api_key_env: str | None = None
+    timeout_sec: float = Field(default=60.0, gt=0)
+
+
+class LTMEmbeddingConfig(LTMModelEndpointConfig):
+    dimension: int = Field(default=1536, gt=0)
+
+
+class LTMHarnessConfig(BaseModel):
+    """Strict opt-in configuration for the SQLite cross-session LTM."""
+
+    enabled: bool = False
+    embedding: LTMEmbeddingConfig = Field(default_factory=LTMEmbeddingConfig)
+    rerank: LTMModelEndpointConfig = Field(default_factory=LTMModelEndpointConfig)
+    vector_top_k: int = Field(default=30, ge=1)
+    rerank_top_k: int = Field(default=5, ge=1)
+    min_rerank_score: float = Field(default=0.25, ge=0.0, le=1.0)
+
+
+class MemoryHarnessConfig(BaseModel):
+    """Feature switches for the next-generation memory harness.
+
+    These switches are intentionally disabled by default. The deterministic
+    gate routes only to enabled tiers; with operation_triggers disabled the
+    existing V3 memory behavior is preserved.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ltm: LTMHarnessConfig = Field(default_factory=LTMHarnessConfig)
+    session_memory: bool = Field(
+        default=False,
+        description="Enable working-memory construction/retrieval trigger routes.",
+    )
+    operation_triggers: bool = Field(
+        default=False,
+        description="Enable trigger-gated memory operations instead of the legacy interval policy.",
+    )
+    trigger_policy: TriggerPolicyConfig = Field(default_factory=TriggerPolicyConfig)
 
 
 class MemoryConfig(BaseModel):
@@ -43,6 +144,20 @@ class MemoryConfig(BaseModel):
         default=True,
         description="Enable memory agent. Set to false for baseline runs.",
     )
+
+    harness: MemoryHarnessConfig = Field(
+        default_factory=MemoryHarnessConfig,
+        description="Opt-in feature switches for the new memory harness.",
+    )
+
+    @property
+    def ltm_enabled(self) -> bool:
+        """Single effective gate shared by factory, runners, and preflight."""
+        return bool(
+            self.enabled
+            and self.harness.operation_triggers
+            and self.harness.ltm.enabled
+        )
 
     model_name: str = Field(
         default="openrouter/anthropic/claude-opus-4.6",

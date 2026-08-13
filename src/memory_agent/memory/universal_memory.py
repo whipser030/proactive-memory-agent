@@ -6,6 +6,7 @@ Memory types:
 - procedural: Historical solutions and experiences [BUG], [PERF]
 """
 
+import hashlib
 import json
 import shortuuid
 from dataclasses import dataclass, field
@@ -23,15 +24,19 @@ class MemoryEntry:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     access_count: int = 0
     last_accessed: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
     
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "id": self.id,
             "content": self.content,
             "created_at": self.created_at,
             "access_count": self.access_count,
             "last_accessed": self.last_accessed,
         }
+        if self.metadata:
+            data["metadata"] = self.metadata
+        return data
     
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "MemoryEntry":
@@ -41,6 +46,7 @@ class MemoryEntry:
             created_at=data.get("created_at", datetime.now().isoformat()),
             access_count=data.get("access_count", 0),
             last_accessed=data.get("last_accessed"),
+            metadata=dict(data.get("metadata") or {}),
         )
 
 
@@ -78,6 +84,7 @@ class UniversalMemory:
             max_status_length: Maximum character length for status (default: 2000)
         """
         self._status: str = ""
+        self._status_metadata: dict[str, Any] = {}
         self._knowledge: list[MemoryEntry] = []
         self._procedural: list[MemoryEntry] = []
         self._max_status_length = max_status_length
@@ -97,6 +104,10 @@ class UniversalMemory:
         if len(value) > self._max_status_length:
             value = value[:self._max_status_length] + "..."
         self._status = value
+
+    @property
+    def status_metadata(self) -> dict[str, Any]:
+        return self._status_metadata
     
     @property
     def knowledge(self) -> list[MemoryEntry]:
@@ -119,15 +130,53 @@ class UniversalMemory:
         elif memory_type == "procedural":
             self._procedural_index = None
     
-    def update_status(self, content: str) -> None:
+    def update_status(
+        self, content: str, metadata: dict[str, Any] | None = None
+    ) -> None:
         """Update working status.
         
         Args:
             content: New status content (will be truncated if too long)
         """
         self.status = content
+        self._status_metadata = dict(metadata or {}) if content else {}
     
-    def save_knowledge(self, content: str) -> str:
+    @staticmethod
+    def _content_fingerprint(content: str) -> str:
+        normalized = " ".join(content.lower().split())
+        return hashlib.sha1(normalized.encode()).hexdigest()[:16]
+
+    def _save_entry(
+        self,
+        entries: list[MemoryEntry],
+        memory_type: str,
+        content: str,
+        metadata: dict[str, Any] | None,
+    ) -> str:
+        entry_metadata = dict(metadata or {})
+        if metadata is not None:
+            fingerprint = self._content_fingerprint(content)
+            entry_metadata.setdefault("content_fingerprint", fingerprint)
+            source_event_id = entry_metadata.get("source_event_id")
+            if source_event_id:
+                for entry in entries:
+                    if (
+                        entry.metadata.get("source_event_id") == source_event_id
+                        and entry.metadata.get("content_fingerprint") == fingerprint
+                    ):
+                        return entry.id
+        entry = MemoryEntry(
+            id=self._generate_id(),
+            content=content,
+            metadata=entry_metadata,
+        )
+        entries.append(entry)
+        self._invalidate_indices(memory_type)
+        return entry.id
+
+    def save_knowledge(
+        self, content: str, metadata: dict[str, Any] | None = None
+    ) -> str:
         """Save an environmental fact to knowledge memory.
         
         Recommended tags:
@@ -141,15 +190,13 @@ class UniversalMemory:
         Returns:
             The generated memory ID
         """
-        entry = MemoryEntry(
-            id=self._generate_id(),
-            content=content,
+        return self._save_entry(
+            self._knowledge, "knowledge", content, metadata
         )
-        self._knowledge.append(entry)
-        self._invalidate_indices("knowledge")
-        return entry.id
     
-    def save_procedural(self, content: str) -> str:
+    def save_procedural(
+        self, content: str, metadata: dict[str, Any] | None = None
+    ) -> str:
         """Save a solution record to procedural memory.
         
         Recommended tags:
@@ -162,13 +209,9 @@ class UniversalMemory:
         Returns:
             The generated memory ID
         """
-        entry = MemoryEntry(
-            id=self._generate_id(),
-            content=content,
+        return self._save_entry(
+            self._procedural, "procedural", content, metadata
         )
-        self._procedural.append(entry)
-        self._invalidate_indices("procedural")
-        return entry.id
     
     def delete(self, memory_id: str) -> bool:
         """Delete a memory entry by ID.
@@ -295,6 +338,7 @@ class UniversalMemory:
         """
         if not keep_status:
             self._status = ""
+            self._status_metadata = {}
         self._knowledge.clear()
         self._procedural.clear()
         self._invalidate_indices("knowledge")
@@ -302,17 +346,21 @@ class UniversalMemory:
     
     def to_dict(self) -> dict[str, Any]:
         """Serialize memory to dictionary."""
-        return {
+        data = {
             "status": self._status,
             "knowledge": [entry.to_dict() for entry in self._knowledge],
             "procedural": [entry.to_dict() for entry in self._procedural],
         }
+        if self._status_metadata:
+            data["status_metadata"] = self._status_metadata
+        return data
     
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UniversalMemory":
         """Deserialize memory from dictionary."""
         memory = cls()
         memory._status = data.get("status", "")
+        memory._status_metadata = dict(data.get("status_metadata") or {})
         memory._knowledge = [
             MemoryEntry.from_dict(entry) for entry in data.get("knowledge", [])
         ]

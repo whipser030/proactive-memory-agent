@@ -195,7 +195,8 @@ class MemoryEnabledTerminus2(Terminus2):
             sections.append(f"Commands Executed: {cmd_str}")
 
         obs = entry.get("observation", "")
-        # observation is already truncated to ~10KB by Terminus2._limit_output_length
+        # Keep the raw observation; the shared action-context compactor trims only
+        # old-stage tool results after the configured token threshold is reached.
         # Pass it through unchanged so memory agent sees exactly what action agent saw
         sections.append(f"Terminal Output: {obs}")
 
@@ -363,17 +364,6 @@ class MemoryEnabledTerminus2(Terminus2):
                 logger.debug("Session has ended")
                 return episode + 1
 
-            # Check proactive summarization
-            if original_instruction and self._enable_summarize:
-                proactive_summary_result = await self._check_proactive_summarization(
-                    chat, original_instruction, self._session
-                )
-                if proactive_summary_result:
-                    handoff_prompt, subagent_refs = proactive_summary_result
-                    self._pending_subagent_refs = subagent_refs
-                    self._pending_handoff_prompt = handoff_prompt
-                    prompt = handoff_prompt
-
             logging_paths = self._setup_episode_logging(logging_dir, episode)
 
             # Capture injection BEFORE chat call (chat consumes & clears it)
@@ -503,10 +493,10 @@ class MemoryEnabledTerminus2(Terminus2):
                 if feedback and "WARNINGS:" in feedback:
                     observation = (
                         f"Previous response had warnings:\n{feedback}\n\n"
-                        f"{self._limit_output_length(terminal_output)}"
+                        f"{terminal_output}"
                     )
                 else:
-                    observation = self._limit_output_length(terminal_output)
+                    observation = terminal_output
 
             # Record step
             cache_tokens_used = chat.total_cache_tokens - tokens_before_cache
