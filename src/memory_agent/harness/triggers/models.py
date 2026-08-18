@@ -29,6 +29,37 @@ class MemoryTier(StrEnum):
 
 
 @dataclass(frozen=True)
+class IssueCandidate:
+    """Cheap lexical suspicion which is not yet allowed to mutate issue state."""
+
+    candidate_id: str
+    candidate_type: str
+    subject_key: str
+    matched_terms: tuple[str, ...]
+    evidence_spans: tuple[str, ...]
+    source_scopes: tuple[str, ...]
+    step: int
+    evidence_fingerprint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class IssueAssessment:
+    """Semantic verdict for one disputed issue candidate."""
+
+    candidate_id: str
+    confirmed: bool
+    confirmed_type: str | None
+    reason: str
+    supporting_evidence: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class TriggerContext:
     session_id: str
     task_id: str

@@ -30,6 +30,7 @@ class EventCorrelator:
         state: SessionTriggerState,
         context: TriggerContext,
         signals: TriggerSignals,
+        confirmed_issue_types: frozenset[str] | None = None,
     ) -> list[StateTransition]:
         transitions: list[StateTransition] = []
         state.current_step = context.step
@@ -39,12 +40,18 @@ class EventCorrelator:
         self._update_artifacts(state, context)
         self._update_verifications(state, context, signals)
         self._update_failure_issue(state, context, signals, transitions)
-        self._update_source_issue(state, context, signals, transitions)
-        self._update_uncertainty_issue(state, context, signals, transitions)
-        self._update_pending_verification_issue(
-            state, context, signals, transitions
+        self._update_source_issue(
+            state, context, signals, transitions, confirmed_issue_types
         )
-        self._update_risk_issues(state, context, signals, transitions)
+        self._update_uncertainty_issue(
+            state, context, signals, transitions, confirmed_issue_types
+        )
+        self._update_pending_verification_issue(
+            state, context, signals, transitions, confirmed_issue_types
+        )
+        self._update_risk_issues(
+            state, context, signals, transitions, confirmed_issue_types
+        )
         self._resolve_issues(state, context, signals, transitions)
 
         if context.reward is not None or context.evaluator_feedback:
@@ -281,9 +288,17 @@ class EventCorrelator:
         context: TriggerContext,
         signals: TriggerSignals,
         transitions: list[StateTransition],
+        confirmed_issue_types: frozenset[str] | None,
     ) -> None:
+        risky_fallback_confirmed = (
+            confirmed_issue_types is None
+            or "source_blocked" in confirmed_issue_types
+        )
         if not signals.has("source_block", "observation"):
-            if signals.has("unsafe_fallback", "analysis", "plan"):
+            if (
+                risky_fallback_confirmed
+                and signals.has("unsafe_fallback", "analysis", "plan")
+            ):
                 for issue in state.issues.values():
                     if issue.issue_type == "source_blocked" and issue.lifecycle_state in {
                         IssueLifecycle.OBSERVED,
@@ -306,7 +321,8 @@ class EventCorrelator:
         )
         target = (
             IssueLifecycle.ACTIONABLE
-            if signals.has("unsafe_fallback", "analysis", "plan")
+            if risky_fallback_confirmed
+            and signals.has("unsafe_fallback", "analysis", "plan")
             else IssueLifecycle.PENDING_EVIDENCE
         )
         if signals.has("safe_source_recovery", "analysis", "plan"):
@@ -319,7 +335,13 @@ class EventCorrelator:
         context: TriggerContext,
         signals: TriggerSignals,
         transitions: list[StateTransition],
+        confirmed_issue_types: frozenset[str] | None,
     ) -> None:
+        if (
+            confirmed_issue_types is not None
+            and "unresolved_boundary" not in confirmed_issue_types
+        ):
+            return
         if not signals.has("uncertainty", "task", "observation"):
             return
         issue, created = self._get_or_create(
@@ -340,6 +362,7 @@ class EventCorrelator:
         context: TriggerContext,
         signals: TriggerSignals,
         transitions: list[StateTransition],
+        confirmed_issue_types: frozenset[str] | None,
     ) -> None:
         rules = []
         if signals.has("high_risk") and signals.has("certain_claim", "analysis", "plan", "observation"):
@@ -349,6 +372,11 @@ class EventCorrelator:
         if signals.has("mapping_drift", "observation", "evaluator"):
             rules.append("mapping_drift")
         for issue_type in rules:
+            if (
+                confirmed_issue_types is not None
+                and issue_type not in confirmed_issue_types
+            ):
+                continue
             issue, _ = self._get_or_create(
                 state,
                 issue_type,
@@ -368,8 +396,14 @@ class EventCorrelator:
         context: TriggerContext,
         signals: TriggerSignals,
         transitions: list[StateTransition],
+        confirmed_issue_types: frozenset[str] | None,
     ) -> None:
         """Track an explicit doubt only when the agent also names a check."""
+        if (
+            confirmed_issue_types is not None
+            and "pending_verification" not in confirmed_issue_types
+        ):
+            return
         if not (
             signals.has("speculation", "analysis", "plan")
             and signals.has("uncertainty", "analysis", "plan")

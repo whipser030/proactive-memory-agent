@@ -8,6 +8,8 @@ from dataclasses import replace
 from typing import Any
 
 from .construction import match_construction
+from .issue_candidates import build_issue_candidates
+from .issue_classifier import IssueClassifier
 from .models import (
     IssueLifecycle,
     MemoryTier,
@@ -37,6 +39,7 @@ class TriggerEngine:
         log_decisions: bool = True,
         session_memory_enabled: bool = True,
         ltm_enabled: bool = True,
+        issue_classifier: IssueClassifier | None = None,
     ) -> None:
         registry = PatternRegistry(pattern_overrides, pattern_additions)
         self.extractor = SignalExtractor(registry)
@@ -50,6 +53,21 @@ class TriggerEngine:
         self.log_decisions = log_decisions
         self.session_memory_enabled = session_memory_enabled
         self.ltm_enabled = ltm_enabled
+        self.issue_classifier = issue_classifier
+        self.last_classifier_metrics: dict[str, Any] = {}
+        self.classifier_metrics: dict[str, Any] = {
+            "calls": 0,
+            "confirmed": 0,
+            "rejected": 0,
+            "errors": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_tokens": 0,
+            "cost_usd": 0.0,
+            "latency_sec": 0.0,
+        }
+        self._assessment_cache: dict[str, Any] = {}
         self.decision_log: list[dict[str, Any]] = []
         self._evaluation_sequence = 0
 
@@ -58,13 +76,102 @@ class TriggerEngine:
         return self.state_manager.state
 
     def evaluate(self, context: TriggerContext) -> TriggerDecision:
+        """Legacy deterministic evaluation retained for unit compatibility."""
+        signals = self.extractor.extract(context)
+        transitions = list(self.state_manager.update(context, signals))
+        return self._finish_evaluation(context, signals, transitions)
+
+    async def evaluate_async(self, context: TriggerContext) -> TriggerDecision:
+        """Production path: semantically confirm disputed issues before mutation."""
+        signals = self.extractor.extract(context)
+        candidates = build_issue_candidates(context, signals)
+        assessments = ()
+        classifier_error = None
+        self.last_classifier_metrics = {}
+        if candidates:
+            fresh_by_id = {}
+            uncached = tuple(
+                item for item in candidates
+                if item.evidence_fingerprint not in self._assessment_cache
+            )
+            if uncached and self.issue_classifier is None:
+                classifier_error = "issue classifier is not configured"
+            elif uncached:
+                result = await self.issue_classifier.classify(uncached)
+                fresh_by_id = {
+                    item.candidate_id: item for item in result.assessments
+                }
+                classifier_error = result.error
+                self.last_classifier_metrics = dict(result.metrics)
+                self.classifier_metrics["calls"] += result.metrics.get(
+                    "model_call_count", 0
+                )
+                self.classifier_metrics["confirmed"] += sum(
+                    item.confirmed for item in result.assessments
+                )
+                self.classifier_metrics["rejected"] += sum(
+                    not item.confirmed for item in result.assessments
+                )
+                self.classifier_metrics["errors"] += bool(result.error)
+                for name in (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "reasoning_tokens",
+                    "cache_tokens",
+                    "cost_usd",
+                    "latency_sec",
+                ):
+                    self.classifier_metrics[name] += result.metrics.get(name, 0)
+                if not result.error:
+                    for candidate in uncached:
+                        self._assessment_cache[candidate.evidence_fingerprint] = (
+                            fresh_by_id[candidate.candidate_id]
+                        )
+            assessments = tuple(
+                self._assessment_cache.get(
+                    item.evidence_fingerprint,
+                    fresh_by_id.get(item.candidate_id),
+                )
+                for item in candidates
+                if (
+                    item.evidence_fingerprint in self._assessment_cache
+                    or item.candidate_id in fresh_by_id
+                )
+            )
+        confirmed_types = frozenset(
+            item.confirmed_type
+            for item in assessments
+            if item.confirmed and item.confirmed_type
+        )
+        transitions = list(self.state_manager.update(
+            context,
+            signals,
+            confirmed_issue_types=confirmed_types,
+        ))
+        return self._finish_evaluation(
+            context,
+            signals,
+            transitions,
+            issue_candidates=candidates,
+            issue_assessments=assessments,
+            issue_classifier_error=classifier_error,
+        )
+
+    def _finish_evaluation(
+        self,
+        context: TriggerContext,
+        signals,
+        transitions: list[StateTransition],
+        *,
+        issue_candidates=(),
+        issue_assessments=(),
+        issue_classifier_error: str | None = None,
+    ) -> TriggerDecision:
         self._evaluation_sequence += 1
         decision_id = (
             f"{context.session_id}:{context.task_id}:"
             f"{context.step}:{self._evaluation_sequence}"
         )
-        signals = self.extractor.extract(context)
-        transitions = list(self.state_manager.update(context, signals))
         construct = match_construction(context, signals, self.state, transitions)
         retrieve = match_retrieval(context, signals, self.state)
         candidate_construct = list(construct)
@@ -126,6 +233,10 @@ class TriggerEngine:
                     deduplicated_hits=deduplicated,
                     decision=decision,
                     gate_outcome=gate_outcome,
+                    issue_candidates=issue_candidates,
+                    issue_assessments=issue_assessments,
+                    issue_classifier_error=issue_classifier_error,
+                    issue_classifier_metrics=self.last_classifier_metrics,
                 )
             )
         return decision
@@ -169,6 +280,10 @@ class TriggerEngine:
         deduplicated_hits: list[dict[str, Any]],
         decision: TriggerDecision,
         gate_outcome: str,
+        issue_candidates=(),
+        issue_assessments=(),
+        issue_classifier_error: str | None = None,
+        issue_classifier_metrics: dict | None = None,
     ) -> dict[str, Any]:
         matched_signals = {
             name: cls._bounded_evidence(evidence)
@@ -228,6 +343,10 @@ class TriggerEngine:
             },
             "matched_signals": matched_signals,
             "scoped_matches": scoped_matches,
+            "issue_candidates": [item.to_dict() for item in issue_candidates],
+            "issue_assessments": [item.to_dict() for item in issue_assessments],
+            "issue_classifier_error": issue_classifier_error,
+            "issue_classifier_metrics": dict(issue_classifier_metrics or {}),
             "state_transitions": [
                 {
                     "issue_id": transition.issue_id,
@@ -475,6 +594,7 @@ class TriggerEngine:
         return {
             "state": self.state.to_dict(),
             "decisions": list(self.decision_log),
+            "issue_classifier_metrics": dict(self.classifier_metrics),
         }
 
     def close(self) -> None:

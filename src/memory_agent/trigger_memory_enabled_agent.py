@@ -15,6 +15,7 @@ from harbor.llms.lite_llm import LiteLLM
 
 from .memory.universal_memory import UniversalMemory
 from .harness.triggers import MemoryTier, TriggerContext, TriggerDecision, TriggerEngine
+from .harness.triggers.issue_classifier import IssueClassifier
 from .harness.triggers.models import TriggerChannel, TriggerHit
 from .harness.session_memory.agent import SessionMemoryAgent
 from .harness.session_memory.controller import (
@@ -87,6 +88,7 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
         self._session_memory_controller = SessionMemoryController(
             self._working_memory_agent
         )
+        self._issue_classifier = IssueClassifier(self._memory_llm)
         self._injection_method = injection_method
         self._operation_triggers_enabled = operation_triggers
         self._session_memory_enabled = session_memory
@@ -318,6 +320,9 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
                 "memory_type": item.record.memory_type,
                 "content": item.record.content,
                 "scope": item.record.scope,
+                # INT-03 uses provenance from MEM-003 to distinguish a verified
+                # closed-loop recovery from merely similar procedural text.
+                "metadata": item.record.metadata,
                 "rerank_score": item.rerank_score,
             }
             for item in matches
@@ -884,6 +889,35 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
             "per_rule_counts": per_rule,
         }
 
+    def _record_issue_classifier_usage(self, step_count: int, stage: str) -> None:
+        """Count the classifier as Memory LLM work and surface fail-closed errors."""
+        if self._trigger_engine is None:
+            return
+        metrics = dict(self._trigger_engine.last_classifier_metrics or {})
+        if metrics:
+            self._memory_model_call_count += metrics.get("model_call_count", 0)
+            self._memory_prompt_tokens += metrics.get("prompt_tokens", 0)
+            self._memory_completion_tokens += metrics.get("completion_tokens", 0)
+            self._memory_visible_completion_tokens += metrics.get(
+                "completion_tokens", 0
+            )
+            self._memory_reasoning_tokens += metrics.get("reasoning_tokens", 0)
+            self._memory_cache_tokens += metrics.get("cache_tokens", 0)
+            self._memory_cost_usd += metrics.get("cost_usd", 0.0)
+            self._memory_latency_sec += metrics.get("latency_sec", 0.0)
+        audit = (
+            self._trigger_engine.decision_log[-1]
+            if self._trigger_engine.decision_log else {}
+        )
+        if audit.get("issue_classifier_error"):
+            self._memory_error_count += 1
+            logger.warning(
+                "Issue classifier failed closed at %s step %s: %s",
+                stage,
+                step_count,
+                audit["issue_classifier_error"],
+            )
+
     async def _evaluate_trigger_gate(
         self,
         *,
@@ -898,8 +932,7 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
         if self._trigger_engine is None:
             raise RuntimeError("operation trigger engine is not initialized")
         self._trigger_gate_evaluation_count += 1
-        decision = self._trigger_engine.evaluate(
-            TriggerContext(
+        trigger_context = TriggerContext(
                 session_id=self._trigger_engine.state.session_id,
                 task_id=self._trigger_engine.state.task_id,
                 step=step_count,
@@ -910,7 +943,12 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
                 commands=tuple(str(command) for command in (commands or [])),
                 lifecycle_stage=lifecycle_stage,
             )
-        )
+        evaluate_async = getattr(self._trigger_engine, "evaluate_async", None)
+        if evaluate_async is None:  # compatibility for isolated legacy fakes
+            decision = self._trigger_engine.evaluate(trigger_context)
+        else:
+            decision = await evaluate_async(trigger_context)
+            self._record_issue_classifier_usage(step_count, lifecycle_stage)
         if suppress_rule_ids:
             suppressed_rule_set = set(suppress_rule_ids)
             decision = TriggerDecision(
@@ -986,7 +1024,7 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
         step = max(self._trigger_engine.state.current_step + 1, self._memory_step_in_episode + 2)
         feedback = json.dumps(evaluation, ensure_ascii=False, default=str)
         self._trigger_gate_evaluation_count += 1
-        decision = self._trigger_engine.evaluate(
+        decision = await self._trigger_engine.evaluate_async(
             TriggerContext(
                 session_id=self._trigger_engine.state.session_id,
                 task_id=self._trigger_engine.state.task_id,
@@ -1000,6 +1038,7 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
                 evaluator_feedback=feedback,
             )
         )
+        self._record_issue_classifier_usage(step, "post_evaluation")
         self._persist_trigger_decision_audit(decision)
         if decision.construct_hits:
             post_evaluation_context = (
@@ -1178,6 +1217,7 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
             task_id=task_key,
             session_memory_enabled=self._session_memory_enabled,
             ltm_enabled=self._ltm_enabled,
+            issue_classifier=self._issue_classifier,
             **self._trigger_policy,
         )
 
@@ -1841,6 +1881,10 @@ class TriggerMemoryEnabledTerminus2(Terminus2):
                 else 0
             ),
             "trigger_audit": self._trigger_audit_summary(),
+            "issue_classifier_metrics": (
+                dict(self._trigger_engine.classifier_metrics)
+                if self._trigger_engine is not None else {}
+            ),
             "working_memory_metrics": dict(
                 self._session_memory_controller.metrics
             ),

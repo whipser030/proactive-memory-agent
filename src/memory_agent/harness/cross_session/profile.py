@@ -27,14 +27,15 @@ WM extraction rules:
 1. Output a requirements array, never a task summary or background paragraph.
 2. Each item must contain, in order: one short source_quote, one independent requirement, and one concrete verification.
 3. Keep an item only when it can be checked through visible Agent operations or the final artifact, or when it changes the execution decision (for example an output path, mandatory source, deadline, exact limit, or prohibition).
-4. Drop descriptive context that neither changes execution nor supports observable acceptance.
+4. Remove context only when doing so does not change set relationships, scope, quantities, dependencies, or acceptance meaning. Preserve qualifiers such as all, each, also, separately, only, except, and unless.
 5. Preserve exact numbers, paths, formats, counts, deadlines, and prohibited outcomes inside the relevant requirement.
 6. source_quote must be the shortest continuous excerpt from TASK_INPUT that is sufficient to support the requirement. Do not copy a complete paragraph when a shorter excerpt is sufficient.
 7. requirement must not introduce a filename, path, number, quantity, limit, or mapping that source_quote does not support.
-8. Preserve quantifiers, negations, and constraint scope from source_quote, including each, every, all, only, separate, and must not. Never collapse one-output-per-item into one output with multiple sections.
-9. If one short source_quote cannot support the whole requirement, split it into independently supported requirements instead of filling gaps yourself.
-10. Merge semantic duplicates only when doing so preserves every number, quantifier, negation, mapping, and constraint scope.
-11. verification must state the observable action and the exact success condition. File existence, openability, or a proxy must not stand in for content, quality, source, mapping, or format checks.
+8. Preserve the original logic. Do not turn addition into replacement, a subset into an exclusive category, or introduce NOT/only/exclude without direct support from TASK_INPUT.
+9. Propagate shared scope into each dependent requirement. For example, if metrics are required "by Axis and Brand," every extracted metric requirement must retain "for each Axis and Brand."
+10. If one short source_quote cannot support the whole requirement, split it into independently supported requirements instead of filling gaps yourself.
+11. Merge semantic duplicates only when doing so preserves every number, quantifier, negation, mapping, and constraint scope.
+12. verification must state the observable action and the exact success condition. File existence, openability, or a proxy must not stand in for content, quality, source, mapping, or format checks.
 
 Examples of correct granularity:
 - source_quote: "contains every required section"

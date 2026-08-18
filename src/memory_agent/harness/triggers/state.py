@@ -22,9 +22,18 @@ class TriggerStateManager:
         self.max_open_issues = max_open_issues
 
     def update(
-        self, context: TriggerContext, signals: TriggerSignals
+        self,
+        context: TriggerContext,
+        signals: TriggerSignals,
+        *,
+        confirmed_issue_types: frozenset[str] | None = None,
     ) -> tuple[StateTransition, ...]:
-        transitions = self.correlator.update(self.state, context, signals)
+        transitions = self.correlator.update(
+            self.state,
+            context,
+            signals,
+            confirmed_issue_types=confirmed_issue_types,
+        )
         self._expire_ephemeral(context.step)
         self._bound_issue_count()
         return tuple(transitions)
@@ -64,4 +73,3 @@ class TriggerStateManager:
                 issue.lifecycle_state = IssueLifecycle.CLOSED
                 issue.revision += 1
         self.state.lifecycle_stage = "closed"
-

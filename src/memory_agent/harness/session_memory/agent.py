@@ -17,6 +17,7 @@ from .models import (
 from .profile_controller import ProfileController
 from .prompts import (
     RETRIEVAL_FAMILY_ACCEPTANCE_GATE,
+    RETRIEVAL_FAMILY_EXACT_FAILURE_RECOVERY,
     RETRIEVAL_FAMILY_GENERIC_PROFILE,
     phase1_system_for,
     phase2_system_for,
@@ -234,6 +235,9 @@ class SessionMemoryAgent:
         retrieval_family = dict(operation_metadata or {}).get(
             "retrieval_family", RETRIEVAL_FAMILY_GENERIC_PROFILE
         )
+        exact_failure_recovery = (
+            retrieval_family == RETRIEVAL_FAMILY_EXACT_FAILURE_RECOVERY
+        )
         total = len(self.memory.knowledge) + len(self.memory.procedural)
         if total <= self.max_memory_in_prompt or not self.use_bm25_prefilter:
             knowledge = self.memory.knowledge
@@ -256,18 +260,19 @@ class SessionMemoryAgent:
                     }
                 )
 
-        add("wm:status", "status", "working_memory", self.memory.status)
-        for status in self.working_statuses:
-            # A resolved check must not compete with open requirements during
-            # retrieval; retaining it in the bank is still useful for audit.
-            if status.state != "open":
-                continue
-            add(
-                f"wm:working_status:{status.issue_id}",
-                "status",
-                "working_memory",
-                json.dumps(status.to_dict(), ensure_ascii=False),
-            )
+        if not exact_failure_recovery:
+            add("wm:status", "status", "working_memory", self.memory.status)
+            for status in self.working_statuses:
+                # A resolved check must not compete with open requirements during
+                # retrieval; retaining it in the bank is still useful for audit.
+                if status.state != "open":
+                    continue
+                add(
+                    f"wm:working_status:{status.issue_id}",
+                    "status",
+                    "working_memory",
+                    json.dumps(status.to_dict(), ensure_ascii=False),
+                )
         if retrieval_family == RETRIEVAL_FAMILY_ACCEPTANCE_GATE:
             for profile in self.profile_controller.candidates():
                 add(
@@ -286,16 +291,34 @@ class SessionMemoryAgent:
                     )
                     else "false"
                 )
-        for entry in knowledge:
-            # MEM-001 fallback contracts are construction records, not an
-            # injectable blob. Requirements belong in the profile list.
-            if entry.metadata.get("trigger_family") == "task_contract":
-                continue
-            add(entry.id, "knowledge", "working_memory", entry.content)
+        if not exact_failure_recovery:
+            for entry in knowledge:
+                # MEM-001 fallback contracts are construction records, not an
+                # injectable blob. Requirements belong in the profile list.
+                if entry.metadata.get("trigger_family") == "task_contract":
+                    continue
+                add(entry.id, "knowledge", "working_memory", entry.content)
         for entry in procedural:
+            if exact_failure_recovery and not self._eligible_int03_recovery(
+                entry.content,
+                entry.metadata,
+                observation,
+                operation_metadata,
+            ):
+                continue
             add(entry.id, "procedural", "working_memory", entry.content)
         for item in dict(operation_metadata or {}).get("ltm_candidates") or []:
             if not isinstance(item, dict):
+                continue
+            if exact_failure_recovery and (
+                str(item.get("memory_type") or "") != "procedural"
+                or not self._eligible_int03_recovery(
+                    str(item.get("content") or ""),
+                    dict(item.get("metadata") or {}),
+                    observation,
+                    operation_metadata,
+                )
+            ):
                 continue
             add(
                 str(item.get("memory_id") or ""),
@@ -304,6 +327,60 @@ class SessionMemoryAgent:
                 item.get("content") or "",
             )
         return candidates
+
+    @staticmethod
+    def _eligible_int03_recovery(
+        content: str,
+        metadata: dict,
+        observation: str,
+        operation_metadata: dict | None,
+    ) -> bool:
+        """Accept only a verified MEM-003 recovery for the current signature.
+
+        Subject similarity is intentionally insufficient: an exact-failure
+        trigger must not turn nearby tool facts into a newly invented repair.
+        Existing MEM-003 metadata proves the failure-to-recovery loop; the
+        candidate text must also name the current deterministic signature.
+        """
+        if metadata.get("trigger_family") != "failure_recovery":
+            return False
+        if "MEM-003" not in (metadata.get("trigger_rule_ids") or []):
+            return False
+
+        trigger_observations = dict(operation_metadata or {}).get(
+            "trigger_observations"
+        ) or []
+        signatures = []
+        for item in trigger_observations:
+            if item.get("rule_id") != "INT-03":
+                continue
+            evidence = item.get("evidence") or []
+            if isinstance(evidence, str):
+                evidence = [evidence]
+            signatures.extend(
+                str(value).strip().lower()
+                for value in evidence
+                if str(value).strip()
+            )
+        lowered_content = content.lower()
+        if not signatures or not any(sig in lowered_content for sig in signatures):
+            return False
+
+        # Exception classes alone are too broad. For deterministic missing-name
+        # failures, retain the concrete module/import/key so bs4 recovery cannot
+        # be offered for a matplotlib failure of the same exception class.
+        detail_patterns = (
+            r"no module named\s+['\"]([^'\"]+)['\"]",
+            r"cannot import name\s+['\"]([^'\"]+)['\"]",
+            r"unexpected keyword argument\s+['\"]([^'\"]+)['\"]",
+            r"keyerror\s*:\s*['\"]([^'\"]+)['\"]",
+        )
+        lowered_observation = observation.lower()
+        for pattern in detail_patterns:
+            matches = re.findall(pattern, lowered_observation)
+            if matches:
+                return matches[-1] in lowered_content
+        return True
 
     # -----------------------------------------------------------------
     # Prompt building
